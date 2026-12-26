@@ -3,7 +3,7 @@
 A shot timer and status display for the Lelit Mara X, on a 4.3" 800×480 ESP32-P4 touch
 display. It reads the machine's serial line for the coffee and steam temperatures, tells
 you when the heat exchanger has settled in the brew range, counts down the warm-up after
-switching on, and times every shot from a reed switch on the pump. It also shows the
+switching on, and times every shot from the pump state in the same line. It also shows the
 bean you're grinding with its recipes, judges each shot against the recipe and suggests
 the next grind setting. Over WiFi it serves a small live web page and takes firmware
 updates. No cloud, no app.
@@ -36,7 +36,7 @@ The first version ran on an ESP8266 with a 128×64 OLED; it lives on at the git 
 - [Hardware](#hardware)
 - [Wiring](#wiring)
   - [Connecting to the Machine](#connecting-to-the-machine)
-  - [The Reed Switch](#the-reed-switch)
+  - [Checking the Pump](#checking-the-pump)
   - [Building the Divider into the Cable](#building-the-divider-into-the-cable)
 - [Setup](#setup)
 - [Beans and Recipes](#beans-and-recipes)
@@ -162,6 +162,7 @@ C1.06,116,124,093,0840,1,0
 | Heat exchanger temperature | `093` | °C, shown as *coffee* temperature |
 | Fast-heat countdown | `0840` | s (not used) |
 | Heating element | `1` | `1` on, `0` off |
+| Pump | `0` | `1` on, `0` off; sent by the V2, not by every version |
 
 Lines whose fields don't have the machine's fixed widths are dropped, so a line that lost
 a byte can't turn `096` into 6 °C. If no line arrives for 5 seconds, the display sends
@@ -191,8 +192,8 @@ line below it,
 each amber on its way and green once there.
 When steam has reached its minimum and the coffee temperature is back in the brew range
 and steady, usually within a minute, it's READY. If that takes longer than 3 minutes, FLUSH FIRST or
-SETTLING says what's still missing. A boiler refill also runs the pump, and the display
-can't tell it from a flush. After a shot, steam below its minimum shows as SETTLING for
+SETTLING says what's still missing. A boiler refill also runs the pump; if the machine
+reports that, the display can't tell it from a flush. After a shot, steam below its minimum shows as SETTLING for
 those 3 minutes, not FLUSH FIRST, with the steam on the line below the coffee temperature.
 
 <p align="center">
@@ -215,9 +216,15 @@ measured, it assumes 30 minutes.
 
 Pump runs of 20 seconds or more count as shots: they update the last shot time, the
 shot counter and today's count. Shorter runs, like flushes and the boiler refill, don't.
-The vibratory pump makes the reed switch flutter at 50 Hz while it runs, and the serial
-wire next to it couples a spike into it with every line; the firmware tells the two
-apart (`timer-p4/main/machine_link.cpp`).
+
+The pump state comes with the machine's line, so there is nothing to mount on the pump.
+It holds from one line to the next, also over a damaged one; after 5 seconds without a
+line the pump counts as stopped (`timer-p4/src/pump.h`). A shot is timed from the first
+line with the pump on to the first with it off, so the brewing screen starts up to a line
+later than the pump, and a shot's time can be off by up to the time between two lines
+either way (0.25 to 1 s, going by what others report). A machine whose line ends after
+the heating element, as reported for some versions, still shows everything else, but its
+shots can't be timed.
 
 The shot count, the last shot, the recent shots, the learned warm-up time, the brew range, the steam
 minimum, the picked bean, the brightness, the widget and the time zone are kept in flash
@@ -232,7 +239,6 @@ packs.
 |---|:-:|---|--:|
 | **Guition JC4880P443C**, `_I_W_Y` variant | 1 | the display | 40 |
 | USB-C power supply (5 V, 2 A or more) and cable | 1 | power | 10 |
-| Reed switch, **normally open** | 1 | pump detection | 1 |
 | Resistors, ¼ W: 1 kΩ and 2 kΩ | 1 each | the divider on the machine's TX line | 1 |
 | Dupont jumper wires, female–female | ~15 | the cable, and measuring the machine's pins | 3 |
 | Male pin header strip, 2.54 mm | 1 | joining wires, the [divider in the cable](#building-the-divider-into-the-cable) | 1 |
@@ -242,9 +248,6 @@ packs.
   panel (ST7701S, MIPI-DSI) with GT911 touch, an ESP32-C6 for WiFi, and an OV02C10
   camera, used only for scanning bags into [Open Beans][open-beans]. The firmware shows
   its screens landscape.
-- **The reed switch** must be normally open. GPIO50 has the internal pull-up, and a
-  closed switch (low) means the pump runs, so a normally closed one would read as a pump
-  that never stops.
 - **The heat shrink:** 4.8 mm over each joint, 12.7 mm as an outer tube over the whole
   joint.
 
@@ -275,10 +278,8 @@ end above the two USB-C ports; the odd pins form the row towards the middle of t
 | 1 | 3V3 | nothing |
 | 2 | 5V | nothing: **don't connect the machine's lines here** |
 | 5 | GND | machine GND and the divider's 2 kΩ |
-| 6 | GND | the reed switch's other side (or join it to the machine's GND wire instead) |
 | 7 | GPIO52 | machine TX, through the 1 kΩ / 2 kΩ divider |
 | 9 | GPIO51 | optional, usually left free: machine RX (3.3 V is enough for it), only if reliably identified |
-| 11 | GPIO50 | reed switch (internal pull-up, closed pulls it to GND) |
 
 The machine's controller is a 5 V system, so its TX goes through a divider to about
 3.3 V before it reaches the ESP32-P4:
@@ -291,9 +292,9 @@ machine TX ──[ 1 kΩ ]──┬──► JP1 pin 7 (GPIO52)
                       GND (JP1 pin 5)
 ```
 
-The pins of the outer row next to these (8, 10, 12: GPIO33, 31, 30) work the same way;
+The pins of the outer row next to these (8 and 10: GPIO33 and 31) work the same way;
 the firmware listens on both rows. `http://marax-display.local/diag` shows what arrives
-on each: lines read and damaged, the serial polarity, and the reed switch.
+on each: lines read and damaged, the serial polarity, and the pump state.
 
 ### Connecting to the Machine
 
@@ -350,14 +351,14 @@ anything:
 The Mara X is a mains appliance with a boiler: opening it and connecting anything to it
 is at your own risk.
 
-### The Reed Switch
+### Checking the Pump
 
-Glue the reed switch onto the housing of the vibration pump, so the pump's magnetic field
-closes it while it runs. One end goes to JP1 pin 11 (GPIO50), the other to GND: join it
-to the machine's GND wire at the machine end, so the cable needs three wires (GND, TX,
-reed), four with RX; or run it as a separate wire to JP1 pin 6. Check on
-`http://marax-display.local/diag` that it closes with the pump and opens again after;
-move it along the housing if it doesn't.
+The cable needs two wires, GND and TX (three with RX). Before relying on the shot timer,
+open `http://marax-display.local/diag` and run a short flush: its "Pump" section should go
+to `RUNNING` and back to `off`, and count the run. If it says the pump isn't in this
+machine's lines, the line has no pump field and shots can't be timed this way. Watch it
+during a boiler refill too: whether the machine reports that as the pump running hasn't
+been checked.
 
 ### Building the Divider into the Cable
 
@@ -499,7 +500,7 @@ Reading, no password needed:
 | `GET /api/history` | coffee and steam temperature every 10 s for the last hour (oldest first, `0` = no data) and the recent shots |
 | `GET /api/settings` | the widget shown and the one set (`auto` until one is), the widgets, the time zone and its default, the local time (`null` until known) |
 | `GET /api/beans` | the bags and their recipes, the picked one, the source (`local` or `open-beans`), and for `local` the limits |
-| `GET /diag` | plain-text diagnostics: version, serial line, reed switch, bean source, camera |
+| `GET /diag` | plain-text diagnostics: version, serial line, pump, bean source, camera |
 
 Changing, as form fields, each with `password` (the OTA password):
 
@@ -543,8 +544,8 @@ camera stills need the OTA password (it travels unencrypted, like everything els
 missing one gets `403` from the settings and bean forms and `401` from `/ota` and
 `/camera.jpg`; a widget, time zone or temperature the display doesn't take gets `400`. The page,
 `/api/status`, `/api/history`, `GET /api/settings`, `/api/beans` and `/diag` need none.
-`/diag` shows the firmware version and uptime, what arrives on the serial line and the
-reed switch, the button and I2C bus, how the last [Open Beans][open-beans] sync, camera
+`/diag` shows the firmware version and uptime, what arrives on the serial line, the
+pump, the button and I2C bus, how the last [Open Beans][open-beans] sync, camera
 still and scan went (or the beans stored on the display and their storage), and free
 memory; it shows no passwords, tokens, WiFi details or the [Open Beans][open-beans]
 address. Anyone on the network can read these, so keep the display on a network you
@@ -574,6 +575,7 @@ The logic without hardware is tested with plain g++, from the repository root:
 
 ```bash
 g++ -std=c++17 -I timer-p4/src test/machine_test.cpp -o /tmp/machine_test && /tmp/machine_test
+g++ -std=c++17 -I timer-p4/src test/pump_test.cpp -o /tmp/pump_test && /tmp/pump_test
 g++ -std=c++17 -I timer-p4/src test/warmup_test.cpp -o /tmp/warmup_test && /tmp/warmup_test
 g++ -std=c++17 -I timer-p4/src test/shot_rules_test.cpp timer-p4/src/shot_rules.c -o /tmp/shot_rules_test && /tmp/shot_rules_test
 g++ -std=c++17 -I timer-p4/src/ui test/ui_format_test.cpp timer-p4/src/ui/ui_format.c -o /tmp/ui_format_test && /tmp/ui_format_test
@@ -584,7 +586,7 @@ g++ -std=c++17 -I timer-p4/src test/brew_status_test.cpp -o /tmp/brew_status_tes
 g++ -std=c++17 -I timer-p4/src test/water_test.cpp -o /tmp/water_test && /tmp/water_test
 ```
 
-They cover the serial-line parser, the end of the warm-up against recorded warm-ups, the
+They cover the serial-line parser, when the pump counts as running, the end of the warm-up against recorded warm-ups, the
 target zone and grind suggestion, the number, time and date formatting, the beans stored
 on the display (what the web page may change, and the file they're kept in), the
 check of the time zone set on the web page, when today's shot count starts again, and
@@ -598,7 +600,7 @@ timer-p4/        the firmware (ESP-IDF), see timer-p4/README.md
                  the bean sources (Open Beans or stored on the display), camera, and
                  app.c, which decides what the screens show
   src/           plain C/C++ shared with the tests: machine.h (serial-line parser),
-                 warmup.h (end of the warm-up), shot_rules.* (target zone, grind
+                 pump.h (whether the pump runs), warmup.h (end of the warm-up), shot_rules.* (target zone, grind
                  suggestion), local_beans.* (the beans stored on the display),
                  posix_tz.* (the time zone check), day_count.h (when today's
                  count starts again), brew_status.h (READY or not), water.h

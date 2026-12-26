@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "../src/machine.h" // the serial-line parser, tested in test/machine_test.cpp
+#include "../src/pump.h"    // whether the pump runs, tested in test/pump_test.cpp
 
 static const char *TAG = "machine";
 
@@ -18,30 +19,15 @@ static const char *const ROW_NAMES[ROWS] = {"inner row", "outer row"};
 static const uart_port_t PORTS[ROWS] = {UART_NUM_1, UART_NUM_2}; // UART0 is the console
 static const int FROM_MACHINE[ROWS] = {52, 33}; // column 4: machine TX
 static const int TO_MACHINE[ROWS] = {51, 31};   // column 5: machine RX
-static const int REED[ROWS] = {50, 30};         // column 6: reed switch
 
 #define BAUD 9600
 #define REQUEST_AFTER_US (5 * 1000000LL)  // no data for this long: send XON again, like the ESP8266
 #define FLIP_AFTER_US (10 * 1000000LL)    // no valid line for this long: try the other polarity
 #define FRESH_US (5 * 1000000LL)          // how long a reading counts as current
-// The vibratory pump's magnet makes the reed switch flutter at 50 Hz while it runs; at
-// other times it may stay closed. The serial wire next to it in the cable couples a short
-// spike into it with every line the machine sends, once a second. So the pump counts as
-// running while the switch has stayed closed for REED_SOLID_US, or closed REED_FLUTTER_EDGES
-// times within REED_FLUTTER_US (an interrupt catches every closing edge), and for
-// REED_HOLD_US after either. The timer logic adds its own 500 ms before the pump stops.
-#define REED_SOLID_US (30 * 1000LL)
-#define REED_FLUTTER_EDGES 3
-#define REED_FLUTTER_US (100 * 1000LL)
-#define REED_HOLD_US (100 * 1000LL)
 
 struct Row {
   unsigned long bytes, valid, invalid;
   char last_line[40];
-  bool reed_closed;
-  unsigned long reed_closures;
-  int64_t reed_changed_at; // when the stable state last changed
-  int64_t last_run_ms;     // how long the switch was last closed
 };
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
@@ -50,27 +36,10 @@ static MachineData latest;
 static int64_t latest_at = -1; // when `latest` arrived, -1 never
 static int latest_row = -1;
 static uint32_t readings; // valid lines so far
+static pump::Monitor pump_monitor; // under `lock`
 static bool inverted;           // the V2 sends inverted, the V1 (with the ESP8266 timer) doesn't
 static unsigned long flips;
 static volatile unsigned long edges[ROWS]; // level changes on the machine TX pins, for the status page
-
-// per row, under `lock`: the last closing edges (esp_timer µs, a ring), and the last time
-// the switch counted as closed
-static int64_t reed_closings[ROWS][REED_FLUTTER_EDGES];
-static unsigned reed_closings_next[ROWS];
-static int64_t reed_closed_at[ROWS] = {-1, -1};
-static volatile unsigned long reed_edges[ROWS];
-
-static void IRAM_ATTR reed_edge(void *arg) {
-  int r = (int)(intptr_t)arg;
-  portENTER_CRITICAL_ISR(&lock);
-  reed_edges[r] = reed_edges[r] + 1;
-  if (gpio_get_level((gpio_num_t)REED[r]) == 0) {
-    reed_closings[r][reed_closings_next[r]] = esp_timer_get_time();
-    reed_closings_next[r] = (reed_closings_next[r] + 1) % REED_FLUTTER_EDGES;
-  }
-  portEXIT_CRITICAL_ISR(&lock);
-}
 
 static void IRAM_ATTR count_edge(void *arg) {
   int r = (int)(intptr_t)arg;
@@ -102,35 +71,11 @@ static void got_line(int r, const char *line) {
     latest_at = now;
     latest_row = r;
     readings++;
+    pump_monitor.update(data.pump, now / 1000);
   } else {
     rows[r].invalid++;
   }
   portEXIT_CRITICAL(&lock);
-}
-
-static void poll_reed(int64_t now) {
-  for (int r = 0; r < ROWS; r++) {
-    bool level_closed = gpio_get_level((gpio_num_t)REED[r]) == 0;
-    portENTER_CRITICAL(&lock);
-    // the ring's oldest entry is the REED_FLUTTER_EDGES-th last closing edge, the newest the last
-    int64_t oldest = reed_closings[r][reed_closings_next[r]];
-    int64_t newest = reed_closings[r][(reed_closings_next[r] + REED_FLUTTER_EDGES - 1) % REED_FLUTTER_EDGES];
-    bool solid = level_closed && newest > 0 && now - newest >= REED_SOLID_US;
-    bool flutter = oldest > 0 && now - oldest < REED_FLUTTER_US;
-    if (solid || flutter) reed_closed_at[r] = now;
-    bool closed = reed_closed_at[r] >= 0 && now - reed_closed_at[r] < REED_HOLD_US;
-    Row &row = rows[r];
-    if (row.reed_closed != closed) {
-      if (closed) {
-        row.reed_closures++;
-      } else {
-        row.last_run_ms = (now - row.reed_changed_at) / 1000;
-      }
-      row.reed_closed = closed;
-      row.reed_changed_at = now;
-    }
-    portEXIT_CRITICAL(&lock);
-  }
 }
 
 static void machine_task(void *arg) {
@@ -164,7 +109,6 @@ static void machine_task(void *arg) {
         }
       }
     }
-    poll_reed(now);
 
     if (now - last_byte > REQUEST_AFTER_US) {
       request_output();
@@ -197,25 +141,16 @@ void machine_start(void) {
     ESP_ERROR_CHECK(uart_param_config(PORTS[r], &config));
     ESP_ERROR_CHECK(uart_set_pin(PORTS[r], TO_MACHINE[r], FROM_MACHINE[r], UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     gpio_pullup_en((gpio_num_t)FROM_MACHINE[r]); // an empty pin reads as an idle line, not noise
-
-    gpio_config_t reed = {};
-    reed.pin_bit_mask = 1ULL << REED[r];
-    reed.mode = GPIO_MODE_INPUT;
-    reed.pull_up_en = GPIO_PULLUP_ENABLE;
-    gpio_config(&reed);
   }
   set_polarity(inverted);
   gpio_install_isr_service(0); // may already run for the touch panel
   for (int r = 0; r < ROWS; r++) {
     gpio_set_intr_type((gpio_num_t)FROM_MACHINE[r], GPIO_INTR_ANYEDGE);
     gpio_isr_handler_add((gpio_num_t)FROM_MACHINE[r], count_edge, (void *)(intptr_t)r);
-    gpio_set_intr_type((gpio_num_t)REED[r], GPIO_INTR_ANYEDGE);
-    gpio_isr_handler_add((gpio_num_t)REED[r], reed_edge, (void *)(intptr_t)r);
-    gpio_intr_enable((gpio_num_t)REED[r]);
     gpio_intr_enable((gpio_num_t)FROM_MACHINE[r]);
   }
   xTaskCreate(machine_task, "machine", 4096, NULL, 5, NULL);
-  ESP_LOGI(TAG, "listening on JP1 columns 4-6, both rows");
+  ESP_LOGI(TAG, "listening on JP1 columns 4-5, both rows");
 }
 
 bool machine_latest(int *hx_temp, int *steam_temp, bool *heating) {
@@ -240,7 +175,7 @@ void machine_reading(MachineData &data, uint32_t &count, int64_t &at_us) {
 
 bool machine_pump_running(void) {
   portENTER_CRITICAL(&lock);
-  bool running = rows[0].reed_closed || rows[1].reed_closed;
+  bool running = pump_monitor.running(esp_timer_get_time() / 1000);
   portEXIT_CRITICAL(&lock);
   return running;
 }
@@ -254,6 +189,8 @@ void machine_describe(char *text, size_t size) {
   int from_row = latest_row;
   bool inv = inverted;
   unsigned long flipped = flips;
+  bool pump_on = pump_monitor.running(esp_timer_get_time() / 1000);
+  pump::Monitor monitor = pump_monitor;
   portEXIT_CRITICAL(&lock);
 
   size_t used = 0;
@@ -271,10 +208,11 @@ void machine_describe(char *text, size_t size) {
         ROW_NAMES[r], FROM_MACHINE[r], copy[r].bytes, copy[r].valid, copy[r].invalid, copy[r].last_line,
         gpio_get_level((gpio_num_t)FROM_MACHINE[r]) ? "high" : "low", edges[r]);
   }
-  ADD("\nReed switch (JP1 column 6)\n");
-  for (int r = 0; r < ROWS; r++) {
-    ADD("  %s (GPIO%d): %s, closed %lu times, last run %.1f s, %lu edges\n", ROW_NAMES[r], REED[r],
-        copy[r].reed_closed ? "CLOSED" : "open", copy[r].reed_closures, copy[r].last_run_ms / 1000.0, reed_edges[r]);
+  ADD("\nPump (last field of the machine's line)\n");
+  if (monitor.known()) {
+    ADD("  %s, ran %lu times, last run %.1f s\n", pump_on ? "RUNNING" : "off", monitor.runs(), monitor.last_run_ms() / 1000.0);
+  } else {
+    ADD("  %s\n", age_ms < 0 ? "no valid line yet" : "not in this machine's lines: shots can't be timed");
   }
 #undef ADD
 }

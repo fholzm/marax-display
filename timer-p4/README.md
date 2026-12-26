@@ -16,7 +16,7 @@ onto it (`DISPLAY_ROTATION`, 90 or 270).
 | LCD reset / backlight (PWM) | 5 / 23 |
 | Touch I2C SDA / SCL (GT911 at 0x5D) | 7 / 8 |
 | C6 over SDIO: CLK, CMD, D0–D3 / C6 reset | 18, 19, 14–17 / 54 |
-| Machine serial, reed switch | header JP1, see below |
+| Machine serial | header JP1, see below |
 
 Of the three buttons on the side, only the right one of the pair reaches the P4 (BOOT,
 GPIO35): a press steps the brightness through 100, 60 and 30 %, or wakes a dimmed or dark
@@ -43,17 +43,16 @@ minutes untouched, or when the pump starts.
 
 The 2×13 header JP1 on the back: pin 1 is at the end above the two USB-C ports, the odd
 pins form the row towards the middle of the board ([Guition's pin map](https://make.net.za/wp-content/uploads/2026/03/3ME3072_F.webp)).
-Counted in columns from the USB-C end, both pins of columns 4–6 are free GPIOs, so each
+Counted in columns from the USB-C end, both pins of columns 4 and 5 are free GPIOs, so each
 wire goes to a column and works in either row; the firmware listens on both
 (`main/machine_link.cpp`):
 
 | JP1 column | Inner / outer row | Connected to |
 |---|---|---|
 | 1–2 | 3V3 / 5V | nothing |
-| 3 | GND / GND | machine GND, the divider's 2 kΩ, the reed switch's other side |
+| 3 | GND / GND | machine GND, the divider's 2 kΩ |
 | 4 | GPIO52 / GPIO33 | machine TX through a 1 kΩ / 2 kΩ divider (the Gicar board is a 5 V system) |
 | 5 | GPIO51 / GPIO31 | optional, usually left free: machine RX (3.3 V is enough for it), only if reliably identified ([why](../README.md#connecting-to-the-machine)) |
-| 6 | GPIO50 / GPIO30 | reed switch |
 
 ```
 machine TX ──[ 1 kΩ ]──┬──► column 4
@@ -65,8 +64,8 @@ machine TX ──[ 1 kΩ ]──┬──► column 4
 
 Leave the far end alone: the four outer pins of columns 10–13 belong to the C6.
 `http://marax-display.local/diag` shows what arrives on each row: lines read and damaged, the
-serial polarity (found by itself; the V2 sends inverted, our V1 doesn't), and the reed
-switch with how long it was last closed.
+serial polarity (found by itself; the V2 sends inverted, our V1 doesn't), and the pump
+state with how long it last ran.
 
 Sources: the panel's init sequence is from ESPHome's
 [`JC4880P443` model](https://github.com/esphome/esphome/blob/dev/esphome/components/mipi_dsi/models/guition.py),
@@ -78,8 +77,11 @@ and the pin map from a [schematic-traced reference](https://github.com/alexex199
 - [x] All screens in LVGL 9, rendered on a PC: Ready, warm-up, out of the brew range,
       brewing, shot done, bean picker, recipe editor, screensaver
 - [x] Board bring-up: display, touch, WiFi through the C6 and updates over WiFi run on the
-      board; the machine's serial line and the reed switch are read on the real machine
-- [x] A real shot timed and counted on the display
+      board; the machine's serial line is read on the real machine
+- [x] A real shot timed and counted on the display (with a reed switch on the pump, as it
+      was then)
+- [x] The pump from the last field of the V2's line instead of a reed switch (tested on a
+      PC; not yet run on the board or a machine)
 - [x] Machine and warm-up logic of the ESP8266/OLED version (`main/timer_logic.cpp`): status, warm-up
       with its curve, shot detection and counter, screensaver, display off, and the
       timer's web page at `http://marax-display.local/` with the same API
@@ -110,12 +112,13 @@ and the pin map from a [schematic-traced reference](https://github.com/alexex199
 main/              the firmware: board.c (panel, touch, backlight), display.c (LVGL),
                    net.c (WiFi, mDNS), ota.c (updates, /diag), web.cpp (the timer's web page),
                    timer_logic.cpp (status, warm-up, shots), machine_link.cpp
-                   (serial line, reed switch), bean_source.* (where the beans come from),
+                   (serial line, pump), bean_source.* (where the beans come from),
                    open_beans.c (display API), open_beans_scan.c (scanning and adding a
                    bag), local_source.c (the beans stored on the display), camera.c (still
                    and live picture), app.c (what the screens show, what taps do), main.c,
                    web_page.h (the page itself)
 src/machine.h      the serial-line parser (test/machine_test.cpp)
+src/pump.h         whether the pump runs, from the line's last field (test/pump_test.cpp)
 src/warmup.h       the end of the warm-up (test/warmup_test.cpp)
 src/posix_tz.*     the check of a time zone from the web page (test/posix_tz_test.cpp)
 src/day_count.h    when today's shot count starts again (test/day_count_test.cpp)

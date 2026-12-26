@@ -16,6 +16,11 @@ static bool parses(const char *line) {
   return parseMachineLine(line, data);
 }
 
+static PumpState pump(const char *line) {
+  MachineData data = {};
+  return parseMachineLine(line, data) ? data.pump : PUMP_UNKNOWN;
+}
+
 int main() {
   MachineData d = {};
   expect("normal line", parseMachineLine("C1.06,116,124,093,0840,1,0", d), true);
@@ -25,6 +30,16 @@ int main() {
   expect("  fields", d.mode == 'V' && d.hxTemp == 24 && !d.heating, true);
   expect("without the last field", parses("C1.06,116,124,093,0840,1"), true);
   expect("without the last field, CR at the end", parses("C1.06,116,124,093,0840,1\r"), true);
+
+  // the pump, the V2's last field
+  expect("pump off", pump("C1.06,116,124,093,0840,1,0") == PUMP_OFF, true);
+  expect("pump on", pump("C1.06,116,124,093,0840,1,1") == PUMP_ON, true);
+  expect("pump on, CR at the end", pump("C1.06,116,124,093,0840,0,1\r") == PUMP_ON, true);
+  expect("pump on, another field after it", pump("C1.06,116,124,093,0840,0,1,7") == PUMP_ON, true);
+  expect("no pump field: unknown, not off", pump("C123b,095,112,063,1095,1") == PUMP_UNKNOWN, true);
+  expect("pump field empty, its digit lost", pump("C1.06,116,124,093,0840,1,") == PUMP_UNKNOWN, true);
+  expect("pump field isn't 0 or 1", pump("C1.06,116,124,093,0840,1,2") == PUMP_UNKNOWN, true);
+  expect("pump field too long, the line end lost", pump("C1.06,116,124,093,0840,1,1C1.06") == PUMP_UNKNOWN, true);
 
   // lost bytes, which a plain sscanf accepts with a wrong hx temperature
   expect("hx lost a digit: \"06\" would read as 6 °C", parses("C1.06,116,124,06,0840,1,0"), false);

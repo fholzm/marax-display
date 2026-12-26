@@ -1,3 +1,4 @@
+.vscode
 # credentials, see timer-p4/secrets.h.example
 secrets.h
 # build outputs

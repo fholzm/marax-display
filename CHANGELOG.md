@@ -6,6 +6,16 @@ notes are on [GitHub](https://github.com/thkleinert/marax-display/releases).
 
 ## Unreleased
 
+### Changed
+- The pump state comes from the machine's serial line (the last field, sent by the Mara X
+  V2) instead of a reed switch on the pump, so the cable needs only GND and TX. Shot times
+  are as fine as the machine's lines, about a second at worst.
+- `/diag` shows the pump instead of the reed switch, and says so if the machine's lines
+  don't have the pump state; shots can't be timed then.
+
+### Removed
+- The reed switch on JP1 pin 11/12 (GPIO50/30) is no longer read.
+
 ## [2.1.1] - 2026-12-19
 
 ### Changed
